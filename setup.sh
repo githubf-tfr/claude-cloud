@@ -3,17 +3,58 @@ set -u
 
 # Surcharges utiles aux tests seulement (en production : défauts).
 CLOUD_LIB=${CLOUD_LIB:-/usr/local/lib}
+CLOUD_BIN=${CLOUD_BIN:-/usr/local/bin}
 CLOUD_ETAPES=${CLOUD_ETAPES:-"garde plugins playwright docker"}
 JOURNAL=${CLOUD_JOURNAL:-/tmp/claude-cloud-setup.log}   # CLOUD_JOURNAL : utile aux tests seulement
 
 # poser FICHIER MODE : stdin -> $CLOUD_LIB/FICHIER ; réécrit seulement si le contenu change.
+# rc 1 si l'écriture ou le chmod échoue.
 poser() {
-  local dest=$CLOUD_LIB/$1 tmp
+  local dest=$CLOUD_LIB/$1 tmp rc=0
   tmp=$(mktemp) || return 1
   cat > "$tmp"
   mkdir -p "${dest%/*}"
-  cmp -s "$tmp" "$dest" || cat "$tmp" > "$dest"
-  chmod "$2" "$dest"
+  cmp -s "$tmp" "$dest" || cat "$tmp" > "$dest" || rc=1
+  chmod "$2" "$dest" || rc=1
+  rm -f "$tmp"
+  return "$rc"
+}
+
+# annoncer_bloc PRÉFIXE : stdin -> bloc balisé (`<!-- PRÉFIXE:début …` … `<!-- PRÉFIXE:fin -->`)
+# de ~/.claude/CLAUDE.md, mémoire user lue par toute session. Mêmes règles que annoncer_claude
+# du kit playwright, dupliquées exprès : ce kit est un heredoc autonome qui tourne aussi hors
+# cloud. Contenu hors bloc intact octet pour octet (head/tail par numéro de ligne) ; marqueurs
+# incohérents : fichier intact, rc 1 ; écriture seulement si le résultat diffère.
+annoncer_bloc() {
+  local f=$HOME/.claude/CLAUDE.md bloc tmp fin sep d f_fin nd nf
+  bloc=$(cat)
+  mkdir -p "${f%/*}" || return 1
+  tmp=$(mktemp) || return 1
+  if [ ! -s "$f" ]; then
+    printf '%s\n' "$bloc" > "$tmp" || { rm -f "$tmp"; return 1; }
+  else
+    d=$(grep -an "^<!-- $1:début" "$f" | cut -d: -f1) || true
+    f_fin=$(grep -an "^<!-- $1:fin -->" "$f" | cut -d: -f1) || true
+    nd=$(printf '%s' "$d" | grep -c .) || true
+    nf=$(printf '%s' "$f_fin" | grep -c .) || true
+    if [ "$nd" -eq 0 ] && [ "$nf" -eq 0 ]; then
+      # $(…; echo .) préserve les \n finaux, que $(…) supprimerait.
+      fin=$(tail -c 2 "$f"; echo .); fin=${fin%.}
+      case $fin in
+        *$'\n\n') sep= ;;
+        *$'\n') sep=$'\n' ;;
+        *) sep=$'\n\n' ;;
+      esac
+      { cat "$f" && printf '%s' "$sep" && printf '%s\n' "$bloc"; } > "$tmp" || { rm -f "$tmp"; return 1; }
+    elif [ "$nd" -eq 1 ] && [ "$nf" -eq 1 ] && [ "$d" -lt "$f_fin" ]; then
+      { head -n $((d - 1)) "$f" && printf '%s\n' "$bloc" && tail -n +$((f_fin + 1)) "$f"; } > "$tmp" || { rm -f "$tmp"; return 1; }
+    else
+      rm -f "$tmp"
+      echo "claude-cloud: marqueurs $1 incohérents dans $f, fichier intact" >&2
+      return 1
+    fi
+  fi
+  cmp -s "$tmp" "$f" || cat "$tmp" > "$f" || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
 }
 
@@ -347,7 +388,7 @@ exit "$rc"
 CLOUD_PLAYWRIGHT_ENSURE
   bash "$CLOUD_LIB/playwright-kit/ensure.sh"
 }
-etape_docker() {
+docker_hook() {
   poser claude-cloud/docker.sh 0755 <<'CLOUD_DOCKER'
 #!/usr/bin/env bash
 # Hook SessionStart : démarre dockerd s'il ne répond pas. Toujours rc 0 : un hook en échec
@@ -379,6 +420,155 @@ CLOUD_DOCKER
     || { echo "claude-cloud: settings.json illisible, hook docker non posé" >&2; rm -f "$tmp"; return 1; }
   cmp -s "$f" "$tmp" || cat "$tmp" > "$f"
   rm -f "$tmp"
+}
+
+etape_docker() {
+  local rc=0 pose cible=$CLOUD_LIB/claude-cloud/docker-build.sh lien=$CLOUD_BIN/cloud-docker-build
+  docker_hook || rc=1
+  poser claude-cloud/docker-build.sh 0755 <<'CLOUD_DOCKER_BUILD'
+#!/usr/bin/env bash
+# cloud-docker-build : `docker buildx build` en session Claude Code cloud.
+# Usage : cloud-docker-build [options de docker buildx build] CONTEXTE
+#
+# En session cloud la sortie HTTPS est interceptée : les certificats reçus sont signés par
+# l'autorité de la session, connue de la VM de session (bundle ci-dessous) et pas des conteneurs.
+# L'outil bâtit une copie du Dockerfile où chaque étape reçoit ce bundle.
+# - Une copie, hors dépôt et supprimée en sortie : le Dockerfile du projet n'est jamais
+#   modifié pour l'interception. Le bundle arrive par un contexte nommé, pas par celui du projet.
+# - `ARG` et non `ENV` : les variables valent pour les `RUN` du build, rien ne reste dans
+#   l'environnement de l'image.
+# - Aucun proxy, réseau par défaut : un conteneur sort directement (observé), et le proxy de
+#   la session répond 405 au HTTP clair (dépôts apt).
+# L'image contient l'autorité de la session : recette fonctionnelle, jamais publication —
+# d'où les refus de pousser.
+# Hors session cloud (bundle absent) : `docker buildx build` tel quel.
+set -u
+
+ca=${CLOUD_CA:-/root/.ccr/ca-bundle.crt}
+[ -e "$ca" ] || exec docker buildx build "$@"
+
+refus() { echo "cloud-docker-build: $*" >&2; exit 2; }
+
+[ $# -gt 0 ] || refus "usage : cloud-docker-build [options de docker buildx build] CONTEXTE"
+contexte=${!#}
+case $contexte in -?*) refus "le contexte doit être le dernier argument, reçu une option : $contexte" ;; esac
+source="" args=()
+pousse() { refus "pousser est refusé, l'image contient l'autorité de la session : $1"; }
+while [ $# -gt 0 ]; do
+  # Tout `push=` dont la valeur n'est pas explicitement fausse est un push (`--push=1`,
+  # `--output=type=image,push=True`…) : on refuse dans le doute.
+  min=${1,,}
+  case $min in --push | *type=registry*) pousse "$1" ;; esac
+  while [[ $min == *push=* ]]; do
+    min=${min#*push=}
+    case ${min%%,*} in false | 0) ;; *) pousse "$1" ;; esac
+  done
+  case $1 in
+    -f | --file)
+      [ $# -ge 2 ] || refus "$1 sans valeur"
+      source=$2; shift ;;
+    --file=*) source=${1#--file=} ;;
+    -f=*) source=${1#-f=} ;;   # docker lit `-f=X` et `-fX` comme `-f X` (observé)
+    -f?*) source=${1#-f} ;;
+    *) args+=("$1") ;;
+  esac
+  shift
+done
+if [ "$contexte" = - ] || [[ $contexte =~ ^[a-z+]+:// ]] || [[ $contexte =~ ^git@ ]]; then
+  refus "contexte distant ou sur l'entrée standard non géré : $contexte"
+fi
+[ "$source" != - ] || refus "Dockerfile sur l'entrée standard non géré"
+[ -n "$source" ] || source=$contexte/Dockerfile
+[ -f "$source" ] || refus "Dockerfile introuvable : $source"
+
+tmp=$(mktemp -d) || refus "dossier temporaire impossible"
+trap 'rm -rf "$tmp"' EXIT
+install -m 0644 "$ca" "$tmp/ca-bundle.crt" || refus "bundle illisible : $ca"
+if [ -e "$source.dockerignore" ]; then
+  cp "$source.dockerignore" "$tmp/Dockerfile.dockerignore" || refus "copie impossible : $source.dockerignore"
+fi
+
+# Insère les lignes après chaque instruction FROM (sauf scratch). Une ligne FROM n'est pas
+# une instruction dans une continuation (`\`) ni dans le corps d'un heredoc.
+awk -v q="'" '
+function insere(   c, n, i, v) {
+  c = "/usr/local/share/ca-certificates/cloud-session-ca.crt"
+  # Sous /usr/local/share/ca-certificates : survit à la régénération du magasin système
+  # (installation du paquet ca-certificates), qui écrase les deux copies suivantes.
+  print "COPY --from=cloud-session-ca ca-bundle.crt " c
+  print "COPY --from=cloud-session-ca ca-bundle.crt /etc/ssl/certs/ca-certificates.crt"
+  print "COPY --from=cloud-session-ca ca-bundle.crt /etc/ssl/cert.pem"
+  # Clients à magasin embarqué ou propre : ils ignorent le magasin système.
+  n = split("SSL_CERT_FILE PIP_CERT REQUESTS_CA_BUNDLE NODE_EXTRA_CA_CERTS CURL_CA_BUNDLE GIT_SSL_CAINFO", v, " ")
+  for (i = 1; i <= n; i++) print "ARG " v[i] "=" c
+}
+BEGIN { heredoc = "^[0-9]*<<-?[\"" q "]?[^<\"" q "]+[\"" q "]?$" }
+{
+  print
+  l = $0; sub(/\r$/, "", l)
+  if (ouverts > 0) {                      # corps de heredoc : seule la ligne de fin compte
+    if (tabs[1]) sub(/^\t+/, "", l)
+    if (l == mots[1]) {
+      for (i = 1; i < ouverts; i++) { mots[i] = mots[i + 1]; tabs[i] = tabs[i + 1] }
+      ouverts--
+    }
+    next
+  }
+  n = split(l, m, " ")
+  if (n == 0 || m[1] ~ /^#/) next         # ligne vide ou commentaire : état inchangé
+  est_from = (!suite && toupper(m[1]) == "FROM")
+  suite = (l ~ /\\[ \t]*$/)
+  if (est_from) {
+    if (suite) exit 3
+    for (i = 2; i <= n && m[i] ~ /^--/; i++) ;
+    if (m[i] != "scratch") insere()
+    next
+  }
+  for (i = 1; i <= n; i++) if (m[i] ~ heredoc) {
+    ouverts++
+    tabs[ouverts] = (m[i] ~ /<<-/)
+    sub(/^[0-9]*<<-?/, "", m[i]); gsub("[\"" q "]", "", m[i])
+    mots[ouverts] = m[i]
+  }
+}
+END { if (ouverts > 0) exit 4 }' "$source" > "$tmp/Dockerfile"
+case $? in
+  0) ;;
+  3) refus "instruction FROM sur plusieurs lignes (\\ en fin de ligne) non gérée : $source" ;;
+  4) refus "heredoc non fermé en fin de fichier (ou \`<<MOT\` pris à tort pour un heredoc), cas non géré : $source" ;;
+  *) refus "réécriture impossible : $source" ;;
+esac
+
+docker buildx build -f "$tmp/Dockerfile" --build-context "cloud-session-ca=$tmp" "${args[@]}"
+CLOUD_DOCKER_BUILD
+  pose=$?   # ici et non sur la ligne d'ouverture : publier.sh y attend l'enveloppe en fin de ligne
+  # Le rc compte aussi : une ancienne version exécutable survit à une réécriture en échec.
+  { [ "$pose" -eq 0 ] && [ -x "$cible" ]; } || { echo "claude-cloud: $cible non posé" >&2; return 1; }
+  [ "$(readlink "$lien")" = "$cible" ] || { mkdir -p "$CLOUD_BIN" && ln -sfn "$cible" "$lien"; }
+  # Relu après coup : sur un dossier homonyme, ln crée le lien dedans et rend 0.
+  [ "$(readlink "$lien")" = "$cible" ] || { echo "claude-cloud: lien $lien non posé" >&2; return 1; }
+  # `|| rc=1` après l'ouverture : publier.sh ne passe pas ce corps (du Markdown) à bash -n.
+  annoncer_bloc cloud-docker <<'CLOUD_DOCKER_BLOC' || rc=1
+<!-- cloud-docker:début — bloc géré par le setup cloud (forge), réécrit à chaque construction -->
+## Docker en session cloud
+
+Les conteneurs sortent sans proxy, mais la sortie HTTPS est interceptée et ils ne connaissent
+pas l'autorité de la session (`/root/.ccr/ca-bundle.crt`).
+
+- Bâtir une image : `cloud-docker-build [options de docker buildx build] CONTEXTE`, jamais
+  `docker build` nu. Ne jamais modifier un Dockerfile du projet pour cela, ni désactiver la
+  vérification TLS, ni ajouter `--network host` ou des variables de proxy.
+- `docker compose` : bâtir d'abord par `cloud-docker-build -t <image attendue par le compose>`,
+  puis `docker compose up -d --no-build`.
+- `docker run` qui doit sortir en HTTPS, image bâtie par l'outil comprise : ajouter
+  `-v /root/.ccr/ca-bundle.crt:/cloud-session-ca.crt:ro`, puis `-e VAR=/cloud-session-ca.crt`
+  pour `SSL_CERT_FILE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS` et `CURL_CA_BUNDLE`.
+- Une image bâtie ainsi contient l'autorité de la session : elle vaut pour une recette
+  fonctionnelle, jamais pour une publication. Ne pas la pousser vers un registre ; écrire
+  cette réserve dans tout verdict.
+<!-- cloud-docker:fin -->
+CLOUD_DOCKER_BLOC
+  return "$rc"
 }
 main() {
   local etape rc=0
