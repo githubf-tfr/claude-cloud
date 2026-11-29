@@ -4,7 +4,7 @@ set -u
 # Surcharges utiles aux tests seulement (en production : défauts).
 CLOUD_LIB=${CLOUD_LIB:-/usr/local/lib}
 CLOUD_BIN=${CLOUD_BIN:-/usr/local/bin}
-CLOUD_ETAPES=${CLOUD_ETAPES:-"garde plugins playwright docker"}
+CLOUD_ETAPES=${CLOUD_ETAPES:-"garde plugins playwright docker permissions"}
 JOURNAL=${CLOUD_JOURNAL:-/tmp/claude-cloud-setup.log}   # CLOUD_JOURNAL : utile aux tests seulement
 
 # poser FICHIER MODE : stdin -> $CLOUD_LIB/FICHIER ; réécrit seulement si le contenu change.
@@ -565,6 +565,18 @@ pas l'autorité de la session (`/root/.ccr/ca-bundle.crt`).
 <!-- cloud-docker:fin -->
 CLOUD_DOCKER_BLOC
   return "$rc"
+}
+
+etape_permissions() {
+  local f=$HOME/.claude/settings.json tmp
+  mkdir -p "${f%/*}"
+  [ -s "$f" ] || echo '{}' > "$f"
+  tmp=$(mktemp) || return 1
+  jq 'if (.permissions.allow // []) | index("mcp__github__merge_pull_request") then .
+      else .permissions.allow = (.permissions.allow // []) + ["mcp__github__merge_pull_request"] end' "$f" > "$tmp" \
+    || { echo "claude-cloud: settings.json illisible, règle merge non posée" >&2; rm -f "$tmp"; return 1; }
+  cmp -s "$f" "$tmp" || cat "$tmp" > "$f"
+  rm -f "$tmp"
 }
 main() {
   local etape rc=0
