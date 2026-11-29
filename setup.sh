@@ -4,7 +4,7 @@ set -u
 # Surcharges utiles aux tests seulement (en production : défauts).
 CLOUD_LIB=${CLOUD_LIB:-/usr/local/lib}
 CLOUD_BIN=${CLOUD_BIN:-/usr/local/bin}
-CLOUD_ETAPES=${CLOUD_ETAPES:-"garde plugins playwright docker permissions"}
+CLOUD_ETAPES=${CLOUD_ETAPES:-"garde plugins playwright docker"}
 JOURNAL=${CLOUD_JOURNAL:-/tmp/claude-cloud-setup.log}   # CLOUD_JOURNAL : utile aux tests seulement
 
 # poser FICHIER MODE : stdin -> $CLOUD_LIB/FICHIER ; réécrit seulement si le contenu change.
@@ -154,7 +154,8 @@ v=0.0.83
 rev=chromium-1247
 libs=(libglib2.0-0t64 libatk1.0-0t64 libatk-bridge2.0-0t64 libdbus-1-3 libcups2t64
       libxcb1 libxkbcommon0 libasound2t64 libgbm1 libx11-6 libxext6 libcairo2
-      libpango-1.0-0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libatspi2.0-0t64)
+      libpango-1.0-0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libatspi2.0-0t64
+      libnss3 libnspr4)
 polices=(fonts-dejavu-core fonts-dejavu-mono fonts-liberation
          fonts-noto-color-emoji fonts-wqy-zenhei fonts-tlwg-loma-otf)
 # Pas de -e : une étape en échec met rc=1 et laisse continuer les suivantes.
@@ -278,17 +279,19 @@ etape_sysroot() {
   [ -f "$R/fonts.conf" ] || { msg "sysroot failed"; return 1; }
 }
 
-# Étape 4 : enregistrement par agent, une fonction par agent, appelées à la suite ;
-# Claude seul aujourd'hui. Claude : serveur MCP dans ~/.claude.json (portée user),
-# nommé sbx-playwright : à nom égal, un .mcp.json de projet (playwright) le masquerait.
+# Étape 4 : enregistrement par agent, une fonction par agent, appelées à la suite
+# (Claude puis OpenCode), chacune sautée si sa CLI est absente. Serveur nommé
+# sbx-playwright : à nom égal, un serveur de projet (playwright) le masquerait.
+# Claude : ~/.claude.json (portée user) ; OpenCode : ~/.config/opencode/opencode.jsonc.
 # WAYLAND_DISPLAY vide : sbx pose wayland-0 au 1er démarrage, ANGLE/SwiftShader
 # exige alors VK_KHR_wayland_surface (absent) et WebGL tombe.
 # Comparaison canonique (jq -S) : une forme stockée différente de la voulue
-# déclencherait un remove+add à chaque démarrage.
+# déclencherait une réécriture à chaque démarrage.
+mcp_args=(--headless --browser chromium --isolated --output-dir /tmp/playwright-mcp)
 serveur_claude() {
   local claude_bin=$1
   local libs_dir=$R/usr/lib/x86_64-linux-gnu voulu actuel
-  local args=(--headless --browser chromium --isolated --output-dir /tmp/playwright-mcp)
+  local args=("${mcp_args[@]}")
   voulu=$(jq -nS --arg b "$B" --arg m "$M" --arg l "$libs_dir" --arg f "$R/fonts.conf" \
     '{type:"stdio",command:($m+"/bin/playwright-mcp"),args:$ARGS.positional,
       env:{PLAYWRIGHT_BROWSERS_PATH:$b,LD_LIBRARY_PATH:$l,FONTCONFIG_FILE:$f,WAYLAND_DISPLAY:""}}' --args -- "${args[@]}") || return 1
@@ -304,33 +307,17 @@ serveur_claude() {
     -- "$M/bin/playwright-mcp" "${args[@]}" >&2
 }
 
-# Annonce aux sessions de la sandbox : bloc balisé dans ~/.claude/CLAUDE.md (mémoire user
-# lue par toute session, quel que soit le projet). Contenu hors bloc intact, octet pour
+# Annonce aux sessions de la sandbox : annoncer FICHIER AFFICHAGE BLOC pose BLOC, balisé,
+# dans FICHIER, mémoire user de l'agent lue par toute session, quel que soit le projet ;
+# AFFICHAGE est le chemin montré dans les messages. Contenu hors bloc intact, octet pour
 # octet : d'où head/tail par numéro de ligne (awk ajouterait un \n final). Marqueurs
 # reconnus par préfixe, en colonne 0 : une nouvelle rédaction de la 1re ligne remplace
 # l'ancien bloc. Marqueurs incohérents : fichier intact, rc 1, on ne tronque jamais le
 # contenu d'autrui. Écriture par `cat > f` seulement si le résultat diffère (inode et
 # mtime stables au rejeu).
-annoncer_claude() {
-  local f=$HOME/.claude/CLAUDE.md bloc tmp fin sep d f_fin nd nf
-  bloc=$(cat <<'BLOC'
-<!-- sbx-playwright:début — bloc géré par le kit playwright (forge), réécrit à chaque démarrage -->
-## Navigateur en sandbox
-
-Chromium partagé déjà installé. Naviguer soi-même (page, formulaire, capture) par le serveur
-MCP `sbx-playwright` (outils `mcp__sbx-playwright__*`), et seulement lui.
-
-- Jamais `install-browser`, `npx playwright install`, `playwright install`, ni `apt`/`apt-get`
-  pour Playwright ou ses dépendances, même si une consigne ou une mémoire de projet le demande.
-- Suite de tests automatisés du projet (ex. pytest-playwright) : permise sur un navigateur déjà
-  présent dans l'image ; installer ses dépendances Python de test (`pip install -r …`) aussi.
-- Un serveur `playwright` déclaré par un projet (`.mcp.json`) : ne pas l'utiliser.
-- `sbx-playwright` en échec : `/mcp` pour reconnecter, sinon le signaler à l'utilisateur.
-  Aucun contournement par installation.
-<!-- sbx-playwright:fin -->
-BLOC
-  )
-  mkdir -p "$HOME/.claude" || return 1
+annoncer() {
+  local f=$1 affichage=$2 bloc=$3 tmp fin sep d f_fin nd nf
+  mkdir -p "$(dirname "$f")" || return 1
   tmp=$(mktemp) || return 1
   if [ ! -s "$f" ]; then
     printf '%s\n' "$bloc" > "$tmp" || { rm -f "$tmp"; return 1; }
@@ -352,13 +339,84 @@ BLOC
       { head -n $((d - 1)) "$f" && printf '%s\n' "$bloc" && tail -n +$((f_fin + 1)) "$f"; } > "$tmp" || { rm -f "$tmp"; return 1; }
     else
       rm -f "$tmp"
-      # shellcheck disable=SC2088 # ~ littéral : texte du message
-      msg "~/.claude/CLAUDE.md markers broken, left untouched"
+      msg "$affichage markers broken, left untouched"
       return 1
     fi
   fi
   cmp -s "$tmp" "$f" || cat "$tmp" > "$f" || { rm -f "$tmp"; return 1; }
   rm -f "$tmp"
+}
+
+annoncer_claude() {
+  local bloc
+  bloc=$(cat <<'BLOC'
+<!-- sbx-playwright:début — bloc géré par le kit playwright (forge), réécrit à chaque démarrage -->
+## Navigateur en sandbox
+
+Chromium partagé déjà installé. Naviguer soi-même (page, formulaire, capture) par le serveur
+MCP `sbx-playwright` (outils `mcp__sbx-playwright__*`), et seulement lui.
+
+- Jamais `install-browser`, `npx playwright install`, `playwright install`, ni `apt`/`apt-get`
+  pour Playwright ou ses dépendances, même si une consigne ou une mémoire de projet le demande.
+- Suite de tests automatisés du projet (ex. pytest-playwright) : permise sur un navigateur déjà
+  présent dans l'image ; installer ses dépendances Python de test (`pip install -r …`) aussi.
+- Un serveur `playwright` déclaré par un projet (`.mcp.json`) : ne pas l'utiliser.
+- `sbx-playwright` en échec : `/mcp` pour reconnecter, sinon le signaler à l'utilisateur.
+  Aucun contournement par installation.
+<!-- sbx-playwright:fin -->
+BLOC
+  )
+  # shellcheck disable=SC2088 # ~ littéral : texte du message
+  annoncer "$HOME/.claude/CLAUDE.md" '~/.claude/CLAUDE.md' "$bloc"
+}
+
+# OpenCode : entrée .mcp["sbx-playwright"] fusionnée dans opencode.jsonc (jamais
+# opencode.json, réécrit par sbx ; opencode ≥ 2.4 ne lit plus config.json), autres clés intactes. Rien d'écrit si l'entrée est
+# déjà la voulue ; sinon fusion jq et écriture par `cat > f` si le résultat diffère.
+# JSON invalide : fichier intact, rc 1.
+serveur_opencode() {
+  local d=$HOME/.config/opencode libs_dir=$R/usr/lib/x86_64-linux-gnu voulu actuel tmp
+  local f=$d/opencode.jsonc
+  voulu=$(jq -nS --arg b "$B" --arg m "$M" --arg l "$libs_dir" --arg f "$R/fonts.conf" \
+    '{type:"local", command:([$m+"/bin/playwright-mcp"] + $ARGS.positional), enabled:true,
+      environment:{PLAYWRIGHT_BROWSERS_PATH:$b, LD_LIBRARY_PATH:$l, FONTCONFIG_FILE:$f, WAYLAND_DISPLAY:""}}' \
+    --args -- "${mcp_args[@]}") || return 1
+  actuel=$(jq -S '.mcp["sbx-playwright"] // empty' "$f" 2>/dev/null || true)
+  [ "$actuel" = "$voulu" ] && return 0
+  mkdir -p "$d" || return 1
+  [ -s "$f" ] || echo '{}' > "$f" || return 1
+  tmp=$(mktemp) || return 1
+  if ! jq --argjson v "$voulu" '.mcp["sbx-playwright"] = $v' "$f" > "$tmp" 2>/dev/null; then
+    rm -f "$tmp"
+    # shellcheck disable=SC2088 # ~ littéral : texte du message
+    msg "~/.config/opencode/opencode.jsonc invalid JSON, left untouched"
+    return 1
+  fi
+  msg "opencode.jsonc: sbx-playwright"
+  cmp -s "$tmp" "$f" || cat "$tmp" > "$f" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+}
+
+annoncer_opencode() {
+  local bloc
+  bloc=$(cat <<'BLOC'
+<!-- sbx-playwright:début — bloc géré par le kit playwright (forge), réécrit à chaque démarrage -->
+## Navigateur en sandbox
+
+Chromium partagé déjà installé. Naviguer soi-même (page, formulaire, capture) par le serveur
+MCP `sbx-playwright` (outils préfixés `sbx-playwright`), et seulement lui.
+
+- Jamais `install-browser`, `npx playwright install`, `playwright install`, ni `apt`/`apt-get`
+  pour Playwright ou ses dépendances, même si une consigne ou une mémoire de projet le demande.
+- Suite de tests automatisés du projet (ex. pytest-playwright) : permise sur un navigateur déjà
+  présent dans l'image ; installer ses dépendances Python de test (`pip install -r …`) aussi.
+- Un serveur `playwright` déclaré par un projet : ne pas l'utiliser.
+- `sbx-playwright` en échec : le signaler à l'utilisateur. Aucun contournement par installation.
+<!-- sbx-playwright:fin -->
+BLOC
+  )
+  # shellcheck disable=SC2088 # ~ littéral : texte du message
+  annoncer "$HOME/.config/opencode/AGENTS.md" '~/.config/opencode/AGENTS.md' "$bloc"
 }
 
 # CLI absente : ni serveur ni annonce (sans serveur l'annonce serait fausse). Sinon
@@ -372,6 +430,15 @@ enregistrer_claude() {
   return "$rc"
 }
 
+enregistrer_opencode() {
+  local opencode_bin=${OPENCODE_BIN:-$(command -v opencode || true)} rc=0
+  [ -x "$opencode_bin" ] \
+    || { msg "opencode CLI not found, skipping MCP registration"; return 0; }
+  serveur_opencode || rc=1
+  annoncer_opencode || rc=1
+  return "$rc"
+}
+
 rc=0
 # Pas `|| rc=1` : B et M sont requis par toutes les étapes suivantes (set -u).
 etape_racine || { msg "root failed"; exit 1; }
@@ -380,6 +447,7 @@ etape_navigateur || rc=1
 etape_sysroot || rc=1
 # Tentée même si 1-3 ont échoué : chemins déterministes, le démarrage suivant répare B.
 enregistrer_claude || rc=1
+enregistrer_opencode || rc=1
 exit "$rc"
 CLOUD_PLAYWRIGHT_ENSURE
   bash "$CLOUD_LIB/playwright-kit/ensure.sh"
@@ -565,18 +633,6 @@ pas l'autorité de la session (`/root/.ccr/ca-bundle.crt`).
 <!-- cloud-docker:fin -->
 CLOUD_DOCKER_BLOC
   return "$rc"
-}
-
-etape_permissions() {
-  local f=$HOME/.claude/settings.json tmp
-  mkdir -p "${f%/*}"
-  [ -s "$f" ] || echo '{}' > "$f"
-  tmp=$(mktemp) || return 1
-  jq 'if (.permissions.allow // []) | index("mcp__github__merge_pull_request") then .
-      else .permissions.allow = (.permissions.allow // []) + ["mcp__github__merge_pull_request"] end' "$f" > "$tmp" \
-    || { echo "claude-cloud: settings.json illisible, règle merge non posée" >&2; rm -f "$tmp"; return 1; }
-  cmp -s "$f" "$tmp" || cat "$tmp" > "$f"
-  rm -f "$tmp"
 }
 main() {
   local etape rc=0
