@@ -4,7 +4,7 @@ set -u
 # Surcharges utiles aux tests seulement (en production : défauts).
 CLOUD_LIB=${CLOUD_LIB:-/usr/local/lib}
 CLOUD_BIN=${CLOUD_BIN:-/usr/local/bin}
-CLOUD_ETAPES=${CLOUD_ETAPES:-"garde plugins playwright docker"}
+CLOUD_ETAPES=${CLOUD_ETAPES:-"garde permissions plugins playwright docker"}
 JOURNAL=${CLOUD_JOURNAL:-/tmp/claude-cloud-setup.log}   # CLOUD_JOURNAL : utile aux tests seulement
 
 # poser FICHIER MODE : stdin -> $CLOUD_LIB/FICHIER ; réécrit seulement si le contenu change.
@@ -110,6 +110,23 @@ jq --arg c /usr/local/lib/claude-plugins-kit/garde-rm.sh '
 cmp -s "$f" "$tmp" || cat "$tmp" > "$f"
 CLOUD_PLUGINS_ENREGISTRE
   bash "$CLOUD_LIB/claude-plugins-kit/garde-enregistre.sh"
+}
+etape_permissions() {
+  poser claude-plugins-kit/permissions.sh 0755 <<'CLOUD_PLUGINS_PERMISSIONS'
+#!/usr/bin/env bash
+set -euo pipefail
+f="$HOME/.claude/settings.json"
+mkdir -p "${f%/*}"
+[ -s "$f" ] || echo '{}' > "$f"
+tmp=$(mktemp)
+trap 'rm -f "$tmp"' EXIT
+jq '.permissions.allow //= []
+  | reduce ("mcp__claude_ai_mcp_vault", "mcp__claude_ai_mcp_fs") as $r (.;
+      if any(.permissions.allow[]; . == $r) then . else .permissions.allow += [$r] end)' "$f" > "$tmp" \
+  || { echo "claude-plugins kit: settings.json illisible, connecteurs non autorisés" >&2; exit 1; }
+cmp -s "$f" "$tmp" || cat "$tmp" > "$f"
+CLOUD_PLUGINS_PERMISSIONS
+  bash "$CLOUD_LIB/claude-plugins-kit/permissions.sh"
 }
 etape_plugins() {
   poser claude-plugins-kit/ensure.sh 0755 <<'CLOUD_PLUGINS_ENSURE'
