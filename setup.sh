@@ -126,6 +126,8 @@ plugins=(
   "caveman@caveman JuliusBrussee/caveman actif"
   "superpowers@claude-plugins-official anthropics/claude-plugins-official actif"
   "claude-security@claude-plugins-official anthropics/claude-plugins-official inactif"
+  "obsidian@obsidian-skills obsidianmd/obsidian-skills actif"
+  "frontend-design@claude-plugins-official anthropics/claude-plugins-official actif"
 )
 if [ ! -x "$claude_bin" ]; then
   echo "claude-plugins kit: claude CLI not found, skipping" >&2
